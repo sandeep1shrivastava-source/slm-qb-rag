@@ -1,0 +1,8 @@
+streamlit[auth]
+google-api-python-client
+google-auth
+google-genai
+pymupdf
+python-docx
+numpy
+requests
