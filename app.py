@@ -81,6 +81,11 @@ def init_db():
             embedding BLOB
         )
     """)
+    # Auto-upgrade older rag_store.db files missing the 'source' column
+    try:
+        conn.execute("ALTER TABLE chunks ADD COLUMN source TEXT DEFAULT 'original'")
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
     return conn
 
