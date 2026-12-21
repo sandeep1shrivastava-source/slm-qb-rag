@@ -27,13 +27,12 @@ EMBED_MODEL = "text-embedding-004"
 GEN_MODEL = "gemini-2.5-flash"
 
 BTL_LEVELS = {
-    "Balanced Mix (L1-L6)": "Create a balanced mix across Bloom's Taxonomy levels (L1 Remember, L2 Understand, L3 Apply, L4 Analyze, L5 Evaluate, L6 Create).",
-    "L1 - Remember": "Target L1 (Remember): recall facts, terms, basic concepts, and definitions. Use verbs like define, list, identify, recall.",
-    "L2 - Understand": "Target L2 (Understand): explain ideas, interpret, summarize, classify. Use verbs like explain, summarize, compare, interpret.",
-    "L3 - Apply": "Target L3 (Apply): use information in new situations, solve problems, calculate. Use verbs like apply, solve, demonstrate, calculate.",
-    "L4 - Analyze": "Target L4 (Analyze): draw connections, differentiate, diagnose causes, break down components. Use verbs like analyze, differentiate, examine, diagnose.",
-    "L5 - Evaluate": "Target L5 (Evaluate): justify a stand or decision, critique, judge validity. Use verbs like evaluate, critique, justify, defend.",
-    "L6 - Create": "Target L6 (Create): design, formulate, propose a new solution or model. Use verbs like design, formulate, construct, propose.",
+    "L1 - Remember": "recall facts, terms, basic concepts, and definitions (verbs: define, list, identify, recall).",
+    "L2 - Understand": "explain ideas, interpret, summarize, classify (verbs: explain, summarize, compare, interpret).",
+    "L3 - Apply": "use information in new situations, solve problems, calculate (verbs: apply, solve, demonstrate, calculate).",
+    "L4 - Analyze": "draw connections, differentiate, diagnose causes, break down components (verbs: analyze, differentiate, examine, diagnose).",
+    "L5 - Evaluate": "justify a stand or decision, critique, judge validity (verbs: evaluate, critique, justify, defend).",
+    "L6 - Create": "design, formulate, propose a new solution or model (verbs: design, formulate, construct, propose).",
 }
 
 gemini_client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
@@ -280,8 +279,12 @@ with col1:
     doc_type = st.selectbox("Reference Filter (Source Docs)", ["All", "slm", "mcq", "qb", "misconceptions"])
     topic = st.text_input("Topic / Concept", value="photosynthesis")
 with col2:
-    btl_choice = st.selectbox("Target Bloom's Taxonomy Level (BTL)", list(BTL_LEVELS.keys()))
-    num_q = st.number_input("Number of QB MCQs to Generate", 1, 30, 5)
+    selected_btls = st.multiselect(
+        "Target Bloom's Taxonomy Levels (BTL)",
+        options=list(BTL_LEVELS.keys()),
+        default=list(BTL_LEVELS.keys()),  # Defaults to all 6 levels; remove any you don't need
+    )
+    num_q = st.number_input("Number of QB MCQs to Generate", 1, 30, 6)
 
 if "last_qb_output" not in st.session_state:
     st.session_state["last_qb_output"] = ""
