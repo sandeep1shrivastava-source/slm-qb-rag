@@ -1,5 +1,6 @@
 import io
 import re
+import time
 import sqlite3
 from datetime import datetime
 import numpy as np
@@ -24,7 +25,7 @@ if not st.user.is_logged_in:
 # --- 2. Config & Helpers ---
 DB_PATH = "rag_store.db"
 EMBED_MODEL = "text-embedding-004"
-GEN_MODEL = "gemini-2.5-flash"
+GEN_MODEL = "gemini-2.5-flash"  # Auto-routes to latest Flash-Lite; can also set "gemini-3.8-flash"
 
 BTL_LEVELS = {
     "L1 - Remember": "recall facts, terms, basic concepts, and definitions (verbs: define, list, identify, recall).",
@@ -81,7 +82,6 @@ def init_db():
             embedding BLOB
         )
     """)
-    # Auto-upgrade older rag_store.db files missing the 'source' column
     try:
         conn.execute("ALTER TABLE chunks ADD COLUMN source TEXT DEFAULT 'original'")
     except sqlite3.OperationalError:
@@ -182,7 +182,7 @@ def sync_drive_folder(root_folder_id: str):
     return counts
 
 
-def retrieve_context(query: str, doc_type: str = None, top_k: int = 5):
+def retrieve_context(query: str, doc_type: str = None, top_k: int = 8):
     conn = init_db()
     sql = "SELECT doc_type, subject, source, text, embedding FROM chunks"
     params = []
@@ -231,6 +231,17 @@ def upload_qb_docx_to_drive(dest_folder_id: str, filename: str, content_text: st
     ).execute()
 
 
+def build_docx_bytes(title: str, content_text: str) -> bytes:
+    doc = Document()
+    doc.add_heading(title, level=1)
+    for line in content_text.splitlines():
+        if line.strip():
+            doc.add_paragraph(line)
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
 def index_approved_text(file_id: str, doc_type: str, subject: str, text: str):
     conn = init_db()
     cur = conn.cursor()
@@ -244,13 +255,24 @@ def index_approved_text(file_id: str, doc_type: str, subject: str, text: str):
     conn.close()
 
 
+def extract_stems(markdown_text: str) -> list[str]:
+    """Pull brief question lines from generated text to prevent duplicates in later batches."""
+    stems = []
+    for line in markdown_text.splitlines():
+        clean = line.strip()
+        if re.match(r"^(?:\*\*)?(?:Q(?:uestion)?\s*\d+|\d+[\.\)])", clean, re.IGNORECASE):
+            stems.append(clean[:140])
+    return stems
+
+
 # --- 3. Sidebar (Account & Retrieval Settings) ---
 with st.sidebar:
     st.write(f"Signed in as **{st.user.name}**")
     if st.button("Log out"):
         st.logout()
     st.divider()
-    top_k = st.slider("Retrieved Reference Chunks", 1, 12, 5)
+    top_k = st.slider("Retrieved Reference Chunks", 1, 20, 8)
+    batch_size = st.slider("Batch Size per API Call", 10, 25, 20, help="Smaller batches keep BTL balance tighter.")
     st.caption(
         "Tip: Share Source as **Viewer** and Destination as **Editor** with:\n"
         f"`{st.secrets['gcp_service_account']['client_email']}`"
@@ -285,80 +307,146 @@ with st.expander("Google Drive Folders & Sync", expanded=True):
                 i, s = sync_drive_folder(source_folder_id)
             st.success(f"Done! Indexed: {i} new/updated | Skipped: {s} unchanged")
 
-# --- 5. BTL-Targeted QB Generation ---
+# --- 5. Multi-Set, Batched BTL-Targeted QB Generation ---
 col1, col2 = st.columns(2)
 with col1:
     doc_type = st.selectbox("Reference Filter (Source Docs)", ["All", "slm", "mcq", "qb", "misconceptions"])
-    topic = st.text_input("Topic / Concept", value="photosynthesis")
+    topic = st.text_input("Topic / Concept", value="Statistical Analysis")
 with col2:
     selected_btls = st.multiselect(
         "Target Bloom's Taxonomy Levels (BTL)",
         options=list(BTL_LEVELS.keys()),
-        default=list(BTL_LEVELS.keys()),  # Defaults to all 6 levels; remove any you don't need
+        default=list(BTL_LEVELS.keys()),
     )
-    num_q = st.number_input("Number of QB MCQs to Generate", 1, 30, 6)
+    scol1, scol2 = st.columns(2)
+    with scol1:
+        num_q = st.number_input("Questions per Set", min_value=1, max_value=300, value=60, step=10)
+    with scol2:
+        num_sets = st.number_input("Number of Sets", min_value=1, max_value=5, value=1, step=1)
 
-if "last_qb_output" not in st.session_state:
-    st.session_state["last_qb_output"] = ""
+if "generated_sets" not in st.session_state:
+    st.session_state["generated_sets"] = {}
 
-if st.button("Retrieve Context & Generate QB", type="primary"):
-    dt = None if doc_type == "All" else doc_type
-    with st.spinner("Retrieving relevant context from all reference documents..."):
-        hits = retrieve_context(topic, doc_type=dt, top_k=top_k)
-
-    if not hits:
-        st.warning("No matching chunks found. Click 'Sync & Index Source Files' above first.")
+if st.button("Retrieve Context & Generate QB Sets", type="primary"):
+    if not selected_btls:
+        st.warning("Please select at least one Bloom's Taxonomy Level (BTL).")
     else:
-        context_block = "\n\n".join(
-            f"[{h['doc_type'].upper()} | {h['source'].upper()} | {h['subject']}]\n{h['text']}" for h in hits
-        )
-        with st.expander(f"Retrieved Reference Context ({len(hits)} chunks)", expanded=False):
-            st.text(context_block)
+        dt = None if doc_type == "All" else doc_type
+        with st.spinner("Retrieving relevant context from all reference documents..."):
+            hits = retrieve_context(topic, doc_type=dt, top_k=top_k)
 
-        prompt = f"""You are an expert academic assessment designer creating a Question Bank (QB).
-Generate {num_q} high-quality Multiple Choice Questions (MCQs) on the topic "{topic}".
+        if not hits:
+            st.warning("No matching chunks found. Click 'Sync & Index Source Files' above first.")
+        else:
+            context_block = "\n\n".join(
+                f"[{h['doc_type'].upper()} | {h['source'].upper()} | {h['subject']}]\n{h['text']}" for h in hits
+            )
+            with st.expander(f"Retrieved Reference Context ({len(hits)} chunks)", expanded=False):
+                st.text(context_block)
+
+            btl_instructions = "\n".join(f"- {lvl}: {BTL_LEVELS[lvl]}" for lvl in selected_btls)
+            total_batches_per_set = (num_q + batch_size - 1) // batch_size
+            total_steps = num_sets * total_batches_per_set
+            progress_bar = st.progress(0, text="Starting batched QB generation...")
+
+            all_sets = {}
+            seen_stems = []
+            step_idx = 0
+
+            for s_num in range(1, num_sets + 1):
+                set_parts = []
+                q_start = 1
+                remaining = num_q
+
+                while remaining > 0:
+                    current_count = min(batch_size, remaining)
+                    q_end = q_start + current_count - 1
+                    step_idx += 1
+                    progress_bar.progress(
+                        step_idx / total_steps,
+                        text=f"Generating Set {s_num}/{num_sets} — Questions {q_start}–{q_end} of {num_q}...",
+                    )
+
+                    avoid_block = ""
+                    if seen_stems:
+                        # Keep only the most recent 60 stems in prompt to stay concise
+                        recent = "\n".join(f"- {st_line}" for st_line in seen_stems[-60:])
+                        avoid_block = (
+                            "\nAVOID DUPLICATING THESE PREVIOUSLY GENERATED QUESTIONS:\n"
+                            f"{recent}\n"
+                        )
+
+                    prompt = f"""You are an expert academic assessment designer creating a Question Bank (QB).
+This is **Set {s_num}**, Questions **Q{q_start} through Q{q_end}** ({current_count} MCQs total) on the topic "{topic}".
 
 BLOOM'S TAXONOMY REQUIREMENT:
-{BTL_LEVELS[btl_choice]}
-
+Distribute these {current_count} questions as evenly as possible across ALL of the following selected BTL levels:
+{btl_instructions}
+{avoid_block}
 Use the reference context below (incorporate any misconceptions as plausible distractors).
+Number each question sequentially from Q{q_start} to Q{q_end}.
 For each MCQ provide:
 - Question Stem
 - Options A, B, C, D
 - Correct Answer
 - BTL Level & brief Justification
-- Explanation (explaining why the correct option is right and why key distractors are wrong)
+- Explanation (why the correct option is right and why key distractors are wrong)
 
 REFERENCE CONTEXT:
 {context_block}
 """
-        with st.spinner(f"Generating {num_q} QB MCQs ({btl_choice}) with Gemini..."):
-            resp = gemini_client.models.generate_content(model=GEN_MODEL, contents=prompt)
-            st.session_state["last_qb_output"] = resp.text
+                    try:
+                        resp = gemini_client.models.generate_content(model=GEN_MODEL, contents=prompt)
+                        batch_text = resp.text or ""
+                    except Exception as e:
+                        st.error(f"API error on Set {s_num}, Q{q_start}–Q{q_end}: {e}")
+                        break
 
-if st.session_state["last_qb_output"]:
-    st.subheader("Generated Question Bank (QB)")
-    st.markdown(st.session_state["last_qb_output"])
+                    set_parts.append(batch_text)
+                    seen_stems.extend(extract_stems(batch_text))
+                    q_start += current_count
+                    remaining -= current_count
 
-# --- 6. Save Updated QB Manuscript to Destination Drive & Self-Upgrade ---
-st.divider()
-st.subheader("Save Updated QB Manuscript to Destination Drive")
-edited_qb = st.text_area(
-    "Review / Edit Approved QB Content (saved as .docx in Destination Drive & re-indexed)",
-    value=st.session_state["last_qb_output"],
-    height=200,
-)
+                    if step_idx < total_steps:
+                        time.sleep(1.5)  # Gentle pacing to avoid 429 rate limits
 
-if st.button("Save Updated QB to Destination & Self-Upgrade"):
-    if not edited_qb.strip():
-        st.warning("No QB content to save.")
-    elif not dest_folder_id:
-        st.warning("Please paste your Destination folder URL or ID in the 'Google Drive Folders & Sync' panel above.")
-    else:
-        safe_topic = "".join(c if c.isalnum() or c in "_-" else "_" for c in topic.lower())
-        stamp = datetime.now().strftime("%Y%m%d_%H%M")
-        fname = f"QB_{safe_topic}_{stamp}.docx"
-        with st.spinner(f"Uploading {fname} to Destination Drive & upgrading RAG store..."):
-            uploaded = upload_qb_docx_to_drive(dest_folder_id, fname, edited_qb)
-            index_approved_text(uploaded["id"], "qb", safe_topic, edited_qb)
-        st.success(f"Saved **{uploaded['name']}** to Destination Drive and indexed into RAG store!")
+                all_sets[f"Set {s_num}"] = "\n\n---\n\n".join(set_parts)
+
+            progress_bar.empty()
+            st.session_state["generated_sets"] = all_sets
+            st.success(f"Completed generating {len(all_sets)} set(s) of up to {num_q} MCQs each!")
+
+# --- 6. Preview, Download, Save to Destination Drive & Self-Upgrade ---
+if st.session_state["generated_sets"]:
+    st.divider()
+    set_names = list(st.session_state["generated_sets"].keys())
+    tabs = st.tabs(set_names)
+
+    for tab, s_name in zip(tabs, set_names):
+        with tab:
+            content = st.session_state["generated_sets"][s_name]
+            safe_topic = "".join(c if c.isalnum() or c in "_-" else "_" for c in topic.lower())
+            safe_set = s_name.lower().replace(" ", "_")
+            stamp = datetime.now().strftime("%Y%m%d_%H%M")
+            fname = f"QB_{safe_topic}_{safe_set}_{stamp}.docx"
+
+            d_col1, d_col2 = st.columns([1, 2])
+            with d_col1:
+                st.download_button(
+                    label=f"Download {s_name} (.docx)",
+                    data=build_docx_bytes(f"{topic} - {s_name}", content),
+                    file_name=fname,
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    key=f"dl_{safe_set}",
+                )
+            with d_col2:
+                if st.button(f"Save {s_name} to Destination Drive & Self-Upgrade", key=f"save_{safe_set}"):
+                    if not dest_folder_id:
+                        st.warning("Paste your Destination folder URL or ID in the 'Google Drive Folders & Sync' panel above.")
+                    else:
+                        with st.spinner(f"Uploading {fname} to Destination Drive & upgrading RAG store..."):
+                            uploaded = upload_qb_docx_to_drive(dest_folder_id, fname, content)
+                            index_approved_text(uploaded["id"], "qb", safe_topic, content)
+                        st.success(f"Saved **{uploaded['name']}** to Destination Drive and indexed into RAG store!")
+
+            st.markdown(content)
