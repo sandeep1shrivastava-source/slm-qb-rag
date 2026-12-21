@@ -132,6 +132,11 @@ def sync_drive_folder(root_folder_id: str):
             includeItemsFromAllDrives=True,
         ).execute()
 
+        files_found = results.get("files", [])
+        st.write(f"Debug: Folder `{folder_id}` returned **{len(files_found)}** item(s).")
+        for f in files_found:
+            st.write(f"- `{f['name']}` ({f['mimeType']})")
+
         indexed, skipped = 0, 0
         for f in results.get("files", []):
             fid, name, mime, mod_time = f["id"], f["name"], f["mimeType"], f.get("modifiedTime", "")
