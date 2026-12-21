@@ -128,6 +128,8 @@ def sync_drive_folder(root_folder_id: str):
             q=f"'{folder_id}' in parents and trashed = false",
             fields="files(id, name, mimeType, modifiedTime)",
             pageSize=100,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
         ).execute()
 
         indexed, skipped = 0, 0
@@ -149,7 +151,7 @@ def sync_drive_folder(root_folder_id: str):
                 req = service.files().export_media(fileId=fid, mimeType="text/plain")
                 mime = "text/plain"
             else:
-                req = service.files().get_media(fileId=fid)
+                req = service.files().get_media(fileId=fid, supportsAllDrives=True)
             downloader = MediaIoBaseDownload(buf, req)
             done = False
             while not done:
@@ -221,7 +223,12 @@ def upload_qb_docx_to_drive(dest_folder_id: str, filename: str, content_text: st
         resumable=False,
     )
     file_meta = {"name": filename, "parents": [dest_folder_id]}
-    return service.files().create(body=file_meta, media_body=media, fields="id, name").execute()
+    return service.files().create(
+        body=file_meta,
+        media_body=media,
+        fields="id, name",
+        supportsAllDrives=True,
+    ).execute()
 
 
 def index_approved_text(file_id: str, doc_type: str, subject: str, text: str):
