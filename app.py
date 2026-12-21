@@ -1,19 +1,20 @@
 import io
 import sqlite3
+from datetime import datetime
 import numpy as np
 import pymupdf
 from docx import Document
 import streamlit as st
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload
+from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 from google import genai
 
-st.set_page_config(page_title="SLM QB Generator (Cloud RAG)", layout="wide")
+st.set_page_config(page_title="SLM QB Generator (Cloud RAG + BTL)", layout="wide")
 
 # --- 1. Google OAuth Login Gate ---
 if not st.user.is_logged_in:
-    st.title("SLM QB Generator (RAG)")
+    st.title("SLM QB Generator (RAG + BTL)")
     st.info("Please sign in with your Google account to access the Question Bank Generator.")
     if st.button("Sign in with Google", type="primary"):
         st.login()
@@ -24,13 +25,23 @@ DB_PATH = "rag_store.db"
 EMBED_MODEL = "text-embedding-004"
 GEN_MODEL = "gemini-2.5-flash"
 
+BTL_LEVELS = {
+    "Balanced Mix (L1-L6)": "Create a balanced mix across Bloom's Taxonomy levels (L1 Remember, L2 Understand, L3 Apply, L4 Analyze, L5 Evaluate, L6 Create).",
+    "L1 - Remember": "Target L1 (Remember): recall facts, terms, basic concepts, and definitions. Use verbs like define, list, identify, recall.",
+    "L2 - Understand": "Target L2 (Understand): explain ideas, interpret, summarize, classify. Use verbs like explain, summarize, compare, interpret.",
+    "L3 - Apply": "Target L3 (Apply): use information in new situations, solve problems, calculate. Use verbs like apply, solve, demonstrate, calculate.",
+    "L4 - Analyze": "Target L4 (Analyze): draw connections, differentiate, diagnose causes, break down components. Use verbs like analyze, differentiate, examine, diagnose.",
+    "L5 - Evaluate": "Target L5 (Evaluate): justify a stand or decision, critique, judge validity. Use verbs like evaluate, critique, justify, defend.",
+    "L6 - Create": "Target L6 (Create): design, formulate, propose a new solution or model. Use verbs like design, formulate, construct, propose.",
+}
+
 gemini_client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 
 
 def get_drive_service():
     creds = service_account.Credentials.from_service_account_info(
         dict(st.secrets["gcp_service_account"]),
-        scopes=["https://www.googleapis.com/auth/drive.readonly"],
+        scopes=["https://www.googleapis.com/auth/drive"],
     )
     return build("drive", "v3", credentials=creds)
 
@@ -51,6 +62,7 @@ def init_db():
             file_id TEXT,
             doc_type TEXT,
             subject TEXT,
+            source TEXT DEFAULT 'original',
             text TEXT,
             embedding BLOB
         )
@@ -113,7 +125,6 @@ def sync_drive_folder(root_folder_id: str):
                 skipped += 1
                 continue
 
-            # Download binary or export Google Docs
             buf = io.BytesIO()
             if mime == "application/vnd.google-apps.document":
                 req = service.files().export_media(fileId=fid, mimeType="text/plain")
@@ -134,8 +145,8 @@ def sync_drive_folder(root_folder_id: str):
             for ch in chunks:
                 vec = get_embedding(ch)
                 cur.execute(
-                    "INSERT INTO chunks (file_id, doc_type, subject, text, embedding) VALUES (?, ?, ?, ?, ?)",
-                    (fid, doc_type, name.rsplit(".", 1)[0], ch, vec.tobytes()),
+                    "INSERT INTO chunks (file_id, doc_type, subject, source, text, embedding) VALUES (?, ?, ?, ?, ?, ?)",
+                    (fid, doc_type, name.rsplit(".", 1)[0], "original", ch, vec.tobytes()),
                 )
             cur.execute(
                 "INSERT OR REPLACE INTO files (file_id, name, modified_time, doc_type) VALUES (?, ?, ?, ?)",
@@ -152,7 +163,7 @@ def sync_drive_folder(root_folder_id: str):
 
 def retrieve_context(query: str, doc_type: str = None, top_k: int = 5):
     conn = init_db()
-    sql = "SELECT doc_type, subject, text, embedding FROM chunks"
+    sql = "SELECT doc_type, subject, source, text, embedding FROM chunks"
     params = []
     if doc_type:
         sql += " WHERE doc_type = ?"
@@ -164,58 +175,149 @@ def retrieve_context(query: str, doc_type: str = None, top_k: int = 5):
 
     q_vec = get_embedding(query)
     scored = []
-    for d_type, subj, text, blob in rows:
+    for d_type, subj, src, text, blob in rows:
         emb = np.frombuffer(blob, dtype=np.float32)
-        scored.append((float(np.dot(q_vec, emb)), {"doc_type": d_type, "subject": subj, "text": text}))
+        score = float(np.dot(q_vec, emb))
+        # Slight boost for previously approved feedback items
+        if src == "approved":
+            score += 0.05
+        scored.append((score, {"doc_type": d_type, "subject": subj, "source": src, "text": text}))
     scored.sort(key=lambda x: x[0], reverse=True)
     return [item for _, item in scored[:top_k]]
 
 
-# --- 3. Sidebar & Main UI ---
+def upload_qb_docx_to_drive(dest_folder_id: str, filename: str, content_text: str):
+    service = get_drive_service()
+    doc = Document()
+    doc.add_heading(filename.replace(".docx", ""), level=1)
+    for line in content_text.splitlines():
+        if line.strip():
+            doc.add_paragraph(line)
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+
+    media = MediaIoBaseUpload(
+        buf,
+        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        resumable=False,
+    )
+    file_meta = {"name": filename, "parents": [dest_folder_id]}
+    uploaded = service.files().create(body=file_meta, media_body=media, fields="id, name").execute()
+    return uploaded
+
+
+def index_approved_text(file_id: str, doc_type: str, subject: str, text: str):
+    conn = init_db()
+    cur = conn.cursor()
+    for ch in chunk_text(text):
+        vec = get_embedding(ch)
+        cur.execute(
+            "INSERT INTO chunks (file_id, doc_type, subject, source, text, embedding) VALUES (?, ?, ?, ?, ?, ?)",
+            (file_id, doc_type, subject, "approved", ch, vec.tobytes()),
+        )
+    conn.commit()
+    conn.close()
+
+
+# --- 3. Sidebar: Drive Source & Destination Settings ---
 with st.sidebar:
     st.write(f"Signed in as **{st.user.name}**")
     if st.button("Log out"):
         st.logout()
     st.divider()
-    st.header("Google Drive Sync")
-    folder_id = st.text_input("Drive Folder ID", value=st.secrets.get("DRIVE_FOLDER_ID", ""))
-    if st.button("Sync & Index Drive Files"):
-        if not folder_id:
-            st.warning("Enter your Google Drive Folder ID.")
+    st.header("Google Drive Folders")
+    source_folder_id = st.text_input(
+        "Source Folder ID (Original Docs)",
+        value=st.secrets.get("DRIVE_FOLDER_ID", ""),
+        help="Read-only folder containing SLMs, existing MCQs, QBs, and misconceptions.",
+    )
+    dest_folder_id = st.text_input(
+        "Destination Folder ID (Updated QBs)",
+        value=st.secrets.get("DEST_DRIVE_FOLDER_ID", ""),
+        help="Editor folder where approved updated QB manuscripts (.docx) are saved.",
+    )
+    if st.button("Sync & Index Source Files"):
+        if not source_folder_id:
+            st.warning("Enter your Source Google Drive Folder ID.")
         else:
-            with st.spinner("Scanning Google Drive..."):
-                i, s = sync_drive_folder(folder_id)
+            with st.spinner("Scanning original manuscripts in Google Drive..."):
+                i, s = sync_drive_folder(source_folder_id)
             st.success(f"Done! Indexed: {i} new/updated | Skipped: {s} unchanged")
-    top_k = st.slider("Retrieved Chunks", 1, 10, 4)
+    top_k = st.slider("Retrieved Reference Chunks", 1, 12, 5)
 
-st.title("Self-Upgrading Question Bank Generator (Cloud RAG)")
+# --- 4. Main UI: BTL-Targeted QB Generation ---
+st.title("Self-Upgrading Question Bank Generator (RAG + BTL)")
+
 col1, col2 = st.columns(2)
 with col1:
-    doc_type = st.selectbox("Filter by Document Type", ["All", "slm", "mcq", "qb", "misconceptions"])
+    doc_type = st.selectbox("Reference Filter (Source Docs)", ["All", "slm", "mcq", "qb", "misconceptions"])
     topic = st.text_input("Topic / Concept", value="photosynthesis")
 with col2:
-    num_q = st.number_input("Number of MCQs", 1, 30, 5)
+    btl_choice = st.selectbox("Target Bloom's Taxonomy Level (BTL)", list(BTL_LEVELS.keys()))
+    num_q = st.number_input("Number of QB MCQs to Generate", 1, 30, 5)
 
-if st.button("Retrieve Context & Generate MCQs", type="primary"):
+if "last_qb_output" not in st.session_state:
+    st.session_state["last_qb_output"] = ""
+
+if st.button("Retrieve Context & Generate QB", type="primary"):
     dt = None if doc_type == "All" else doc_type
-    with st.spinner("Retrieving relevant context..."):
+    with st.spinner("Retrieving relevant context from all reference documents..."):
         hits = retrieve_context(topic, doc_type=dt, top_k=top_k)
 
     if not hits:
-        st.warning("No matching chunks found. Click 'Sync & Index Drive Files' in the sidebar first.")
+        st.warning("No matching chunks found. Click 'Sync & Index Source Files' in the sidebar first.")
     else:
-        context_block = "\n\n".join(f"[{h['doc_type'].upper()} | {h['subject']}]\n{h['text']}" for h in hits)
-        with st.expander(f"Retrieved Context ({len(hits)} chunks)", expanded=False):
+        context_block = "\n\n".join(
+            f"[{h['doc_type'].upper()} | {h['source'].upper()} | {h['subject']}]\n{h['text']}" for h in hits
+        )
+        with st.expander(f"Retrieved Reference Context ({len(hits)} chunks)", expanded=False):
             st.text(context_block)
 
-        prompt = f"""Generate {num_q} high-quality Multiple Choice Questions (MCQs) on "{topic}".
-Use the reference context below (incorporate misconceptions as plausible distractors).
-For each MCQ provide: Question stem, Options A-D, Correct Answer, and a brief Explanation.
+        prompt = f"""You are an expert academic assessment designer creating a Question Bank (QB).
+Generate {num_q} high-quality Multiple Choice Questions (MCQs) on the topic "{topic}".
+
+BLOOM'S TAXONOMY REQUIREMENT:
+{BTL_LEVELS[btl_choice]}
+
+Use the reference context below (incorporate any misconceptions as plausible distractors).
+For each MCQ provide:
+- Question Stem
+- Options A, B, C, D
+- Correct Answer
+- BTL Level & brief Justification
+- Explanation (explaining why the correct option is right and why key distractors are wrong)
 
 REFERENCE CONTEXT:
 {context_block}
 """
-        with st.spinner(f"Generating {num_q} MCQs with Gemini..."):
+        with st.spinner(f"Generating {num_q} QB MCQs ({btl_choice}) with Gemini..."):
             resp = gemini_client.models.generate_content(model=GEN_MODEL, contents=prompt)
-            st.subheader("Generated MCQs")
-            st.markdown(resp.text)
+            st.session_state["last_qb_output"] = resp.text
+
+if st.session_state["last_qb_output"]:
+    st.subheader("Generated Question Bank (QB)")
+    st.markdown(st.session_state["last_qb_output"])
+
+# --- 5. Save Updated QB Manuscript to Destination Drive & Self-Upgrade ---
+st.divider()
+st.subheader("Save Updated QB Manuscript to Destination Drive")
+edited_qb = st.text_area(
+    "Review / Edit Approved QB Content (will be saved as .docx in Destination Drive & re-indexed)",
+    value=st.session_state["last_qb_output"],
+    height=200,
+)
+
+if st.button("Save Updated QB to Destination & Self-Upgrade"):
+    if not edited_qb.strip():
+        st.warning("No QB content to save.")
+    elif not dest_folder_id:
+        st.warning("Please enter your Destination Folder ID in the sidebar (and share it as Editor with the service account).")
+    else:
+        safe_topic = "".join(c if c.isalnum() or c in "_-" else "_" for c in topic.lower())
+        stamp = datetime.now().strftime("%Y%m%d_%H%M")
+        fname = f"QB_{safe_topic}_{stamp}.docx"
+        with st.spinner(f"Uploading {fname} to Destination Drive & upgrading RAG store..."):
+            uploaded = upload_qb_docx_to_drive(dest_folder_id, fname, edited_qb)
+            index_approved_text(uploaded["id"], "qb", safe_topic, edited_qb)
+        st.success(f"Saved **{uploaded['name']}** to Destination Drive and indexed into RAG store!")
