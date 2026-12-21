@@ -1,4 +1,5 @@
 import io
+import re
 import sqlite3
 from datetime import datetime
 import numpy as np
@@ -20,7 +21,7 @@ if not st.user.is_logged_in:
         st.login()
     st.stop()
 
-# --- 2. Initialize Gemini & Drive Clients ---
+# --- 2. Config & Helpers ---
 DB_PATH = "rag_store.db"
 EMBED_MODEL = "text-embedding-004"
 GEN_MODEL = "gemini-2.5-flash"
@@ -36,6 +37,20 @@ BTL_LEVELS = {
 }
 
 gemini_client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+
+def extract_drive_folder_id(raw_input: str) -> str:
+    """Accept either a raw Google Drive folder ID or a full Drive folder URL."""
+    raw = raw_input.strip()
+    if not raw:
+        return ""
+    match = re.search(r"/folders/([a-zA-Z0-9_-]+)", raw)
+    if match:
+        return match.group(1)
+    match = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", raw)
+    if match:
+        return match.group(1)
+    return raw
 
 
 def get_drive_service():
@@ -178,7 +193,6 @@ def retrieve_context(query: str, doc_type: str = None, top_k: int = 5):
     for d_type, subj, src, text, blob in rows:
         emb = np.frombuffer(blob, dtype=np.float32)
         score = float(np.dot(q_vec, emb))
-        # Slight boost for previously approved feedback items
         if src == "approved":
             score += 0.05
         scored.append((score, {"doc_type": d_type, "subject": subj, "source": src, "text": text}))
@@ -203,8 +217,7 @@ def upload_qb_docx_to_drive(dest_folder_id: str, filename: str, content_text: st
         resumable=False,
     )
     file_meta = {"name": filename, "parents": [dest_folder_id]}
-    uploaded = service.files().create(body=file_meta, media_body=media, fields="id, name").execute()
-    return uploaded
+    return service.files().create(body=file_meta, media_body=media, fields="id, name").execute()
 
 
 def index_approved_text(file_id: str, doc_type: str, subject: str, text: str):
@@ -220,35 +233,48 @@ def index_approved_text(file_id: str, doc_type: str, subject: str, text: str):
     conn.close()
 
 
-# --- 3. Sidebar: Drive Source & Destination Settings ---
+# --- 3. Sidebar (Account & Retrieval Settings) ---
 with st.sidebar:
     st.write(f"Signed in as **{st.user.name}**")
     if st.button("Log out"):
         st.logout()
     st.divider()
-    st.header("Google Drive Folders")
-    source_folder_id = st.text_input(
-        "Source Folder ID (Original Docs)",
-        value=st.secrets.get("DRIVE_FOLDER_ID", ""),
-        help="Read-only folder containing SLMs, existing MCQs, QBs, and misconceptions.",
+    top_k = st.slider("Retrieved Reference Chunks", 1, 12, 5)
+    st.caption(
+        "Tip: Share Source as **Viewer** and Destination as **Editor** with:\n"
+        f"`{st.secrets['gcp_service_account']['client_email']}`"
     )
-    dest_folder_id = st.text_input(
-        "Destination Folder ID (Updated QBs)",
-        value=st.secrets.get("DEST_DRIVE_FOLDER_ID", ""),
-        help="Editor folder where approved updated QB manuscripts (.docx) are saved.",
-    )
+
+# --- 4. Main Dashboard: Drive Folders Expander ---
+st.title("Self-Upgrading Question Bank Generator (RAG + BTL)")
+
+with st.expander("Google Drive Folders & Sync", expanded=True):
+    dcol1, dcol2 = st.columns(2)
+    with dcol1:
+        source_raw = st.text_input(
+            "Source Folder URL or ID (Original Reference Docs)",
+            value=st.secrets.get("DRIVE_FOLDER_ID", ""),
+            help="Paste the full Drive folder URL or just the folder ID. Read-only access is sufficient.",
+        )
+    with dcol2:
+        dest_raw = st.text_input(
+            "Destination Folder URL or ID (Updated QBs)",
+            value=st.secrets.get("DEST_DRIVE_FOLDER_ID", ""),
+            help="Paste the full Drive folder URL or just the folder ID. Requires Editor access for the service account.",
+        )
+
+    source_folder_id = extract_drive_folder_id(source_raw)
+    dest_folder_id = extract_drive_folder_id(dest_raw)
+
     if st.button("Sync & Index Source Files"):
         if not source_folder_id:
-            st.warning("Enter your Source Google Drive Folder ID.")
+            st.warning("Paste your Source Google Drive folder URL or ID above.")
         else:
             with st.spinner("Scanning original manuscripts in Google Drive..."):
                 i, s = sync_drive_folder(source_folder_id)
             st.success(f"Done! Indexed: {i} new/updated | Skipped: {s} unchanged")
-    top_k = st.slider("Retrieved Reference Chunks", 1, 12, 5)
 
-# --- 4. Main UI: BTL-Targeted QB Generation ---
-st.title("Self-Upgrading Question Bank Generator (RAG + BTL)")
-
+# --- 5. BTL-Targeted QB Generation ---
 col1, col2 = st.columns(2)
 with col1:
     doc_type = st.selectbox("Reference Filter (Source Docs)", ["All", "slm", "mcq", "qb", "misconceptions"])
@@ -266,7 +292,7 @@ if st.button("Retrieve Context & Generate QB", type="primary"):
         hits = retrieve_context(topic, doc_type=dt, top_k=top_k)
 
     if not hits:
-        st.warning("No matching chunks found. Click 'Sync & Index Source Files' in the sidebar first.")
+        st.warning("No matching chunks found. Click 'Sync & Index Source Files' above first.")
     else:
         context_block = "\n\n".join(
             f"[{h['doc_type'].upper()} | {h['source'].upper()} | {h['subject']}]\n{h['text']}" for h in hits
@@ -299,11 +325,11 @@ if st.session_state["last_qb_output"]:
     st.subheader("Generated Question Bank (QB)")
     st.markdown(st.session_state["last_qb_output"])
 
-# --- 5. Save Updated QB Manuscript to Destination Drive & Self-Upgrade ---
+# --- 6. Save Updated QB Manuscript to Destination Drive & Self-Upgrade ---
 st.divider()
 st.subheader("Save Updated QB Manuscript to Destination Drive")
 edited_qb = st.text_area(
-    "Review / Edit Approved QB Content (will be saved as .docx in Destination Drive & re-indexed)",
+    "Review / Edit Approved QB Content (saved as .docx in Destination Drive & re-indexed)",
     value=st.session_state["last_qb_output"],
     height=200,
 )
@@ -312,7 +338,7 @@ if st.button("Save Updated QB to Destination & Self-Upgrade"):
     if not edited_qb.strip():
         st.warning("No QB content to save.")
     elif not dest_folder_id:
-        st.warning("Please enter your Destination Folder ID in the sidebar (and share it as Editor with the service account).")
+        st.warning("Please paste your Destination folder URL or ID in the 'Google Drive Folders & Sync' panel above.")
     else:
         safe_topic = "".join(c if c.isalnum() or c in "_-" else "_" for c in topic.lower())
         stamp = datetime.now().strftime("%Y%m%d_%H%M")
