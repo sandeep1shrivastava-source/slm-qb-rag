@@ -47,6 +47,11 @@ def index_zip_bytes(zip_bytes: bytes, zip_name: str, doc_type: str = "slm") -> t
             if not chunks:
                 skipped += 1
                 continue
+                if name.lower().endswith(".zip"):
+                zi, zs = index_zip_bytes(buf.getvalue(), name, doc_type)
+                indexed += zi
+                skipped += zs
+                continue
             fid = f"zip::{zip_name}::{info.filename}"
             cur.execute("DELETE FROM chunks WHERE file_id = ?", (fid,))
             subject = inner_name.rsplit(".", 1)[0]
@@ -130,11 +135,20 @@ def init_db():
     return conn
 
 
-def get_embedding(text: str) -> np.ndarray:
-    res = gemini_client.models.embed_content(model=EMBED_MODEL, contents=text)
-    vec = np.array(res.embeddings[0].values, dtype=np.float32)
-    norm = np.linalg.norm(vec)
-    return vec / norm if norm > 0 else vec
+def get_embedding(text: str, api_key: str = None) -> np.ndarray:
+    key = (api_key or st.secrets.get("GEMINI_API_KEY", "")).strip()
+    client = genai.Client(api_key=key)
+    for attempt in range(3):
+        try:
+            res = client.models.embed_content(model=EMBED_MODEL, contents=text)
+            vec = np.array(res.embeddings[0].values, dtype=np.float32)
+            norm = np.linalg.norm(vec)
+            return vec / norm if norm > 0 else vec
+        except Exception as e:
+            if "429" in str(e) and attempt < 2:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise e
 
 
 def generate_with_ai(provider: str, model_name: str, prompt: str, api_key: str) -> str:
