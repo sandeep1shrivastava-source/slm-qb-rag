@@ -64,7 +64,7 @@ def index_zip_bytes(zip_bytes: bytes, zip_name: str, doc_type: str = "slm") -> t
             indexed += 1
     conn.close()
     return indexed, skipped
-EMBED_MODEL = "text-embedding-004"
+EMBED_MODEL = "text-embedding-001"
 GEN_MODEL = "gemini-2.5-flash"  # Auto-routes to latest Flash-Lite; can also set "gemini-3.8-flash"
 
 BTL_LEVELS = {
