@@ -217,7 +217,12 @@ def sync_drive_folder(root_folder_id: str):
                 skipped += 1
                 continue
 
-           buf = io.BytesIO()
+          row = cur.execute("SELECT modified_time FROM files WHERE file_id = ?", (fid,)).fetchone()
+            if row and row[0] == mod_time:
+                skipped += 1
+                continue
+
+            buf = io.BytesIO()  # <-- 12 spaces, aligned straight under 'row ='
             try:
                 if mime == "application/vnd.google-apps.document":
                     req = service.files().export_media(fileId=fid, mimeType="text/plain")
@@ -229,10 +234,20 @@ def sync_drive_folder(root_folder_id: str):
                     req = service.files().export_media(fileId=fid, mimeType="text/plain")
                     mime = "text/plain"
                 elif mime.startswith("application/vnd.google-apps."):
-                    # Skip unsupported Google Workspace types (Forms, Drawings, Shortcuts, etc.)
                     st.write(f"Skipping unsupported Google file: `{name}` ({mime})")
                     skipped += 1
                     continue
+                else:
+                    req = service.files().get_media(fileId=fid, supportsAllDrives=True)
+
+                downloader = MediaIoBaseDownload(buf, req)
+                done = False
+                while not done:
+                    _, done = downloader.next_chunk()
+            except Exception as e:
+                st.warning(f"Could not download `{name}` ({mime}): {e}")
+                skipped += 1
+                continue
                 else:
                     req = service.files().get_media(fileId=fid, supportsAllDrives=True)
 
