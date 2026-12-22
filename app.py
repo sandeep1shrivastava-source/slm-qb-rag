@@ -47,11 +47,6 @@ def index_zip_bytes(zip_bytes: bytes, zip_name: str, doc_type: str = "slm") -> t
             if not chunks:
                 skipped += 1
                 continue
-                if name.lower().endswith(".zip"):
-                zi, zs = index_zip_bytes(buf.getvalue(), name, doc_type)
-                indexed += zi
-                skipped += zs
-                continue
             fid = f"zip::{zip_name}::{info.filename}"
             cur.execute("DELETE FROM chunks WHERE file_id = ?", (fid,))
             subject = inner_name.rsplit(".", 1)[0]
