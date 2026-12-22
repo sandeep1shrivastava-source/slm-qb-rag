@@ -2,6 +2,10 @@ import io
 import re
 import time
 import sqlite3
+import zipfile
+import requests
+from openai import OpenAI
+import anthropic
 from datetime import datetime
 import numpy as np
 import pymupdf
@@ -24,6 +28,42 @@ if not st.user.is_logged_in:
 
 # --- 2. Config & Helpers ---
 DB_PATH = "rag_store.db"
+def index_zip_bytes(zip_bytes: bytes, zip_name: str, doc_type: str = "slm") -> tuple[int, int]:
+    """Extract supported chapter files from a ZIP and index them into rag_store.db."""
+    conn = init_db()
+    cur = conn.cursor()
+    indexed, skipped = 0, 0
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            inner_name = info.filename.split("/")[-1]
+            if not inner_name.lower().endswith((".pdf", ".docx", ".txt", ".md", ".csv")):
+                skipped += 1
+                continue
+            file_bytes = zf.read(info.filename)
+            text = extract_text_from_bytes(file_bytes, inner_name, "")
+            chunks = chunk_text(text)
+            if not chunks:
+                skipped += 1
+                continue
+            fid = f"zip::{zip_name}::{info.filename}"
+            cur.execute("DELETE FROM chunks WHERE file_id = ?", (fid,))
+            subject = inner_name.rsplit(".", 1)[0]
+            for ch in chunks:
+                vec = get_embedding(ch)
+                cur.execute(
+                    "INSERT INTO chunks (file_id, doc_type, subject, source, text, embedding) VALUES (?, ?, ?, ?, ?, ?)",
+                    (fid, doc_type, subject, "original", ch, vec.tobytes()),
+                )
+            cur.execute(
+                "INSERT OR REPLACE INTO files (file_id, name, modified_time, doc_type) VALUES (?, ?, ?, ?)",
+                (fid, inner_name, datetime.now().isoformat(), doc_type),
+            )
+            conn.commit()
+            indexed += 1
+    conn.close()
+    return indexed, skipped
 EMBED_MODEL = "text-embedding-004"
 GEN_MODEL = "gemini-2.5-flash"  # Auto-routes to latest Flash-Lite; can also set "gemini-3.8-flash"
 
@@ -96,6 +136,32 @@ def get_embedding(text: str) -> np.ndarray:
     norm = np.linalg.norm(vec)
     return vec / norm if norm > 0 else vec
 
+
+def generate_with_ai(provider: str, model_name: str, prompt: str, api_key: str) -> str:
+    if provider == "Gemini":
+        client = genai.Client(api_key=api_key)
+        resp = client.models.generate_content(model=model_name, contents=prompt)
+        return resp.text or ""
+    elif provider == "ChatGPT (OpenAI)":
+        client = OpenAI(api_key=api_key)
+        resp = client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "You are an expert academic assessment designer creating Question Banks (QBs)."},
+                {"role": "user", "content": prompt},
+            ],
+        )
+        return resp.choices[0].message.content or ""
+    elif provider == "Claude (Anthropic)":
+        client = anthropic.Anthropic(api_key=api_key)
+        resp = client.messages.create(
+            model=model_name,
+            max_tokens=8192,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return resp.content[0].text if resp.content else ""
+    return ""
+    
 
 def chunk_text(text: str, chunk_words=350, overlap=50):
     words = text.split()
@@ -276,13 +342,43 @@ with st.sidebar:
     if st.button("Log out"):
         st.logout()
     st.divider()
+
+    st.subheader("AI Provider & Keys")
+    ai_provider = st.selectbox(
+        "Generation Model Provider",
+        ["Gemini", "ChatGPT (OpenAI)", "Claude (Anthropic)"],
+    )
+
+    if ai_provider == "Gemini":
+        active_api_key = st.text_input(
+            "Gemini API Key",
+            value=st.secrets.get("GEMINI_API_KEY", ""),
+            type="password",
+        )
+        active_model = st.text_input("Gemini Model", value="gemini-2.5-flash")
+    elif ai_provider == "ChatGPT (OpenAI)":
+        active_api_key = st.text_input(
+            "OpenAI API Key",
+            value=st.secrets.get("OPENAI_API_KEY", ""),
+            type="password",
+        )
+        active_model = st.text_input("OpenAI Model", value="gpt-6.2-sol")
+    else:
+        active_api_key = st.text_input(
+            "Anthropic API Key",
+            value=st.secrets.get("ANTHROPIC_API_KEY", ""),
+            type="password",
+        )
+        active_model = st.text_input("Claude Model", value="claude-opus-5-5")
+
+    st.divider()
     top_k = st.slider("Retrieved Reference Chunks", 1, 20, 8)
     batch_size = st.slider("Batch Size per API Call", 10, 25, 20, help="Smaller batches keep BTL balance tighter.")
     st.caption(
         "Tip: Share Source as **Viewer** and Destination as **Editor** with:\n"
         f"`{st.secrets['gcp_service_account']['client_email']}`"
     )
-
+    
 # --- 4. Main Dashboard: Drive Folders Expander ---
 st.title("Self-Upgrading Question Bank Generator (RAG + BTL)")
 
@@ -311,6 +407,29 @@ with st.expander("Google Drive Folders & Sync", expanded=True):
             with st.spinner("Scanning original manuscripts in Google Drive..."):
                 i, s = sync_drive_folder(source_folder_id)
             st.success(f"Done! Indexed: {i} new/updated | Skipped: {s} unchanged")
+
+with st.expander("Upload or Link SLM ZIP File (Multiple Chapters)", expanded=False):
+    zcol1, zcol2 = st.columns(2)
+    with zcol1:
+        uploaded_zip = st.file_uploader("Upload SLM Chapter ZIP", type=["zip"])
+        if uploaded_zip and st.button("Index Uploaded ZIP"):
+            with st.spinner(f"Extracting and indexing {uploaded_zip.name}..."):
+                zi, zs = index_zip_bytes(uploaded_zip.getvalue(), uploaded_zip.name, doc_type="slm")
+            st.success(f"ZIP Done! Indexed: {zi} chapter file(s) | Skipped: {zs}")
+
+    with zcol2:
+        zip_url = st.text_input("Or paste a direct ZIP URL (or Drive file link)")
+        if zip_url and st.button("Download & Index ZIP URL"):
+            with st.spinner("Downloading ZIP..."):
+                dl_url = zip_url.strip()
+                # Convert standard Google Drive file links to direct download URLs
+                m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", dl_url)
+                if m:
+                    dl_url = f"https://drive.google.com/uc?export=download&id={m.group(1)}"
+                r = requests.get(dl_url, timeout=60)
+                r.raise_for_status()
+                zi, zs = index_zip_bytes(r.content, "linked_slm.zip", doc_type="slm")
+            st.success(f"ZIP URL Done! Indexed: {zi} chapter file(s) | Skipped: {zs}")
 
 # --- 5. Multi-Set, Batched BTL-Targeted QB Generation ---
 col1, col2 = st.columns(2)
@@ -401,8 +520,7 @@ REFERENCE CONTEXT:
 {context_block}
 """
                     try:
-                        resp = gemini_client.models.generate_content(model=GEN_MODEL, contents=prompt)
-                        batch_text = resp.text or ""
+                        batch_text = generate_with_ai(ai_provider, active_model, prompt, active_api_key)
                     except Exception as e:
                         st.error(f"API error on Set {s_num}, Q{q_start}–Q{q_end}: {e}")
                         break
@@ -454,4 +572,3 @@ if st.session_state["generated_sets"]:
                             index_approved_text(uploaded["id"], "qb", safe_topic, content)
                         st.success(f"Saved **{uploaded['name']}** to Destination Drive and indexed into RAG store!")
 
-            st.markdown(content)
