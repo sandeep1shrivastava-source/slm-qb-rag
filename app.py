@@ -217,20 +217,32 @@ def sync_drive_folder(root_folder_id: str):
                 skipped += 1
                 continue
 
-            buf = io.BytesIO()
-            if mime == "application/vnd.google-apps.document":
-                req = service.files().export_media(fileId=fid, mimeType="text/plain")
-                mime = "text/plain"
-            else:
-                req = service.files().get_media(fileId=fid, supportsAllDrives=True)
-            downloader = MediaIoBaseDownload(buf, req)
-            done = False
-            while not done:
-                _, done = downloader.next_chunk()
+           buf = io.BytesIO()
+            try:
+                if mime == "application/vnd.google-apps.document":
+                    req = service.files().export_media(fileId=fid, mimeType="text/plain")
+                    mime = "text/plain"
+                elif mime == "application/vnd.google-apps.spreadsheet":
+                    req = service.files().export_media(fileId=fid, mimeType="text/csv")
+                    mime = "text/csv"
+                elif mime == "application/vnd.google-apps.presentation":
+                    req = service.files().export_media(fileId=fid, mimeType="text/plain")
+                    mime = "text/plain"
+                elif mime.startswith("application/vnd.google-apps."):
+                    # Skip unsupported Google Workspace types (Forms, Drawings, Shortcuts, etc.)
+                    st.write(f"Skipping unsupported Google file: `{name}` ({mime})")
+                    skipped += 1
+                    continue
+                else:
+                    req = service.files().get_media(fileId=fid, supportsAllDrives=True)
 
-            text = extract_text_from_bytes(buf.getvalue(), name, mime)
-            chunks = chunk_text(text)
-            if not chunks:
+                downloader = MediaIoBaseDownload(buf, req)
+                done = False
+                while not done:
+                    _, done = downloader.next_chunk()
+            except Exception as e:
+                st.warning(f"Could not download `{name}` ({mime}): {e}")
+                skipped += 1
                 continue
 
             cur.execute("DELETE FROM chunks WHERE file_id = ?", (fid,))
