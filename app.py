@@ -204,7 +204,7 @@ def sync_drive_folder(root_folder_id: str):
             st.write(f"- `{f['name']}` ({f['mimeType']})")
 
         indexed, skipped = 0, 0
-        for f in results.get("files", []):
+        for f in files_found:
             fid, name, mime, mod_time = f["id"], f["name"], f["mimeType"], f.get("modifiedTime", "")
             if mime == "application/vnd.google-apps.folder":
                 sub_i, sub_s = walk(fid, name.lower())
@@ -217,12 +217,7 @@ def sync_drive_folder(root_folder_id: str):
                 skipped += 1
                 continue
 
-          row = cur.execute("SELECT modified_time FROM files WHERE file_id = ?", (fid,)).fetchone()
-            if row and row[0] == mod_time:
-                skipped += 1
-                continue
-
-            buf = io.BytesIO()  # <-- 12 spaces, aligned straight under 'row ='
+            buf = io.BytesIO()
             try:
                 if mime == "application/vnd.google-apps.document":
                     req = service.files().export_media(fileId=fid, mimeType="text/plain")
@@ -248,16 +243,10 @@ def sync_drive_folder(root_folder_id: str):
                 st.warning(f"Could not download `{name}` ({mime}): {e}")
                 skipped += 1
                 continue
-                else:
-                    req = service.files().get_media(fileId=fid, supportsAllDrives=True)
 
-                downloader = MediaIoBaseDownload(buf, req)
-                done = False
-                while not done:
-                    _, done = downloader.next_chunk()
-            except Exception as e:
-                st.warning(f"Could not download `{name}` ({mime}): {e}")
-                skipped += 1
+            text = extract_text_from_bytes(buf.getvalue(), name, mime)
+            chunks = chunk_text(text)
+            if not chunks:
                 continue
 
             cur.execute("DELETE FROM chunks WHERE file_id = ?", (fid,))
