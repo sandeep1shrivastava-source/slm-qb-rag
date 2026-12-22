@@ -454,6 +454,8 @@ if "generated_sets" not in st.session_state:
 if st.button("Retrieve Context & Generate QB Sets", type="primary"):
     if not selected_btls:
         st.warning("Please select at least one Bloom's Taxonomy Level (BTL).")
+    elif not active_api_key.strip():
+        st.warning(f"Please enter your **{ai_provider}** API key in the sidebar first.")
     else:
         dt = None if doc_type == "All" else doc_type
         with st.spinner("Retrieving relevant context from all reference documents..."):
