@@ -26,46 +26,20 @@ if not st.user.is_logged_in:
         st.login()
     st.stop()
 
+# Initialize session-level Gemini token tracking
+if "token_usage" not in st.session_state:
+    st.session_state["token_usage"] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "total_tokens": 0,
+        "calls": 0,
+    }
+
 # --- 2. Config & Helpers ---
 DB_PATH = "rag_store.db"
-def index_zip_bytes(zip_bytes: bytes, zip_name: str, doc_type: str = "slm") -> tuple[int, int]:
-    """Extract supported chapter files from a ZIP and index them into rag_store.db."""
-    conn = init_db()
-    cur = conn.cursor()
-    indexed, skipped = 0, 0
-    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            inner_name = info.filename.split("/")[-1]
-            if not inner_name.lower().endswith((".pdf", ".docx", ".txt", ".md", ".csv")):
-                skipped += 1
-                continue
-            file_bytes = zf.read(info.filename)
-            text = extract_text_from_bytes(file_bytes, inner_name, "")
-            chunks = chunk_text(text)
-            if not chunks:
-                skipped += 1
-                continue
-            fid = f"zip::{zip_name}::{info.filename}"
-            cur.execute("DELETE FROM chunks WHERE file_id = ?", (fid,))
-            subject = inner_name.rsplit(".", 1)[0]
-            for ch in chunks:
-                vec = get_embedding(ch)
-                cur.execute(
-                    "INSERT INTO chunks (file_id, doc_type, subject, source, text, embedding) VALUES (?, ?, ?, ?, ?, ?)",
-                    (fid, doc_type, subject, "original", ch, vec.tobytes()),
-                )
-            cur.execute(
-                "INSERT OR REPLACE INTO files (file_id, name, modified_time, doc_type) VALUES (?, ?, ?, ?)",
-                (fid, inner_name, datetime.now().isoformat(), doc_type),
-            )
-            conn.commit()
-            indexed += 1
-    conn.close()
-    return indexed, skipped
 EMBED_MODEL = "text-embedding-001"
-GEN_MODEL = "gemini-2.5-flash"  # Auto-routes to latest Flash-Lite; can also set "gemini-3.8-flash"
+GEN_MODEL = "gemini-2.5-flash"
 
 BTL_LEVELS = {
     "L1 - Remember": "recall facts, terms, basic concepts, and definitions (verbs: define, list, identify, recall).",
@@ -150,6 +124,17 @@ def generate_with_ai(provider: str, model_name: str, prompt: str, api_key: str) 
     if provider == "Gemini":
         client = genai.Client(api_key=api_key)
         resp = client.models.generate_content(model=model_name, contents=prompt)
+
+        # Track real-time token consumption
+        if hasattr(resp, "usage_metadata") and resp.usage_metadata:
+            um = resp.usage_metadata
+            u = st.session_state["token_usage"]
+            u["input_tokens"] += getattr(um, "prompt_token_count", 0) or 0
+            u["output_tokens"] += getattr(um, "candidates_token_count", 0) or 0
+            u["thinking_tokens"] += getattr(um, "thoughts_token_count", 0) or 0
+            u["total_tokens"] += getattr(um, "total_token_count", 0) or 0
+            u["calls"] += 1
+
         return resp.text or ""
     elif provider == "ChatGPT (OpenAI)":
         client = OpenAI(api_key=api_key)
@@ -170,7 +155,7 @@ def generate_with_ai(provider: str, model_name: str, prompt: str, api_key: str) 
         )
         return resp.content[0].text if resp.content else ""
     return ""
-    
+
 
 def chunk_text(text: str, chunk_words=350, overlap=50):
     words = text.split()
@@ -191,6 +176,44 @@ def extract_text_from_bytes(data: bytes, name: str, mime: str) -> str:
     elif name.lower().endswith((".txt", ".md", ".csv")) or mime.startswith("text/"):
         return data.decode("utf-8", errors="ignore")
     return ""
+
+
+def index_zip_bytes(zip_bytes: bytes, zip_name: str, doc_type: str = "slm") -> tuple[int, int]:
+    """Extract supported chapter files from a ZIP and index them into rag_store.db."""
+    conn = init_db()
+    cur = conn.cursor()
+    indexed, skipped = 0, 0
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            inner_name = info.filename.split("/")[-1]
+            if not inner_name.lower().endswith((".pdf", ".docx", ".txt", ".md", ".csv")):
+                skipped += 1
+                continue
+            file_bytes = zf.read(info.filename)
+            text = extract_text_from_bytes(file_bytes, inner_name, "")
+            chunks = chunk_text(text)
+            if not chunks:
+                skipped += 1
+                continue
+            fid = f"zip::{zip_name}::{info.filename}"
+            cur.execute("DELETE FROM chunks WHERE file_id = ?", (fid,))
+            subject = inner_name.rsplit(".", 1)[0]
+            for ch in chunks:
+                vec = get_embedding(ch)
+                cur.execute(
+                    "INSERT INTO chunks (file_id, doc_type, subject, source, text, embedding) VALUES (?, ?, ?, ?, ?, ?)",
+                    (fid, doc_type, subject, "original", ch, vec.tobytes()),
+                )
+            cur.execute(
+                "INSERT OR REPLACE INTO files (file_id, name, modified_time, doc_type) VALUES (?, ?, ?, ?)",
+                (fid, inner_name, datetime.now().isoformat(), doc_type),
+            )
+            conn.commit()
+            indexed += 1
+    conn.close()
+    return indexed, skipped
 
 
 def sync_drive_folder(root_folder_id: str):
@@ -361,7 +384,7 @@ def extract_stems(markdown_text: str) -> list[str]:
     return stems
 
 
-# --- 3. Sidebar (Account & Retrieval Settings) ---
+# --- 3. Sidebar (Account, Provider, Retrieval & Token Usage) ---
 with st.sidebar:
     st.write(f"Signed in as **{st.user.name}**")
     if st.button("Log out"):
@@ -380,7 +403,7 @@ with st.sidebar:
             value=st.secrets.get("GEMINI_API_KEY", ""),
             type="password",
         )
-        active_model = st.text_input("Gemini Model", value="gemini-2.5-flash")
+        active_model = st.text_input("Gemini Model", value=GEN_MODEL)
     elif ai_provider == "ChatGPT (OpenAI)":
         active_api_key = st.text_input(
             "OpenAI API Key",
@@ -398,12 +421,38 @@ with st.sidebar:
 
     st.divider()
     top_k = st.slider("Retrieved Reference Chunks", 1, 20, 8)
-    batch_size = st.slider("Batch Size per API Call", 10, 25, 20, help="Smaller batches keep BTL balance tighter.")
+    batch_size = st.slider(
+        "Batch Size per API Call",
+        10,
+        25,
+        20,
+        help="Smaller batches keep BTL balance tighter.",
+    )
     st.caption(
         "Tip: Share Source as **Viewer** and Destination as **Editor** with:\n"
         f"`{st.secrets['gcp_service_account']['client_email']}`"
     )
-    
+
+    st.divider()
+    st.subheader("Gemini Token Usage (Session)")
+    u = st.session_state["token_usage"]
+    tcol1, tcol2 = st.columns(2)
+    tcol1.metric("Input Tokens", f"{u['input_tokens']:,}")
+    tcol2.metric("Output Tokens", f"{u['output_tokens']:,}")
+    st.caption(
+        f"Total: **{u['total_tokens']:,}** tokens "
+        f"(Thinking: {u['thinking_tokens']:,}) across **{u['calls']}** API call(s)"
+    )
+    if st.button("Reset Token Counter"):
+        st.session_state["token_usage"] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "total_tokens": 0,
+            "calls": 0,
+        }
+        st.rerun()
+
 # --- 4. Main Dashboard: Drive Folders Expander ---
 st.title("Self-Upgrading Question Bank Generator (RAG + BTL)")
 
@@ -447,7 +496,6 @@ with st.expander("Upload or Link SLM ZIP File (Multiple Chapters)", expanded=Fal
         if zip_url and st.button("Download & Index ZIP URL"):
             with st.spinner("Downloading ZIP..."):
                 dl_url = zip_url.strip()
-                # Convert standard Google Drive file links to direct download URLs
                 m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", dl_url)
                 if m:
                     dl_url = f"https://drive.google.com/uc?export=download&id={m.group(1)}"
@@ -520,7 +568,6 @@ if st.button("Retrieve Context & Generate QB Sets", type="primary"):
 
                     avoid_block = ""
                     if seen_stems:
-                        # Keep only the most recent 60 stems in prompt to stay concise
                         recent = "\n".join(f"- {st_line}" for st_line in seen_stems[-60:])
                         avoid_block = (
                             "\nAVOID DUPLICATING THESE PREVIOUSLY GENERATED QUESTIONS:\n"
@@ -558,7 +605,7 @@ REFERENCE CONTEXT:
                     remaining -= current_count
 
                     if step_idx < total_steps:
-                        time.sleep(1.5)  # Gentle pacing to avoid 429 rate limits
+                        time.sleep(1.5)
 
                 all_sets[f"Set {s_num}"] = "\n\n---\n\n".join(set_parts)
 
@@ -598,4 +645,3 @@ if st.session_state["generated_sets"]:
                             uploaded = upload_qb_docx_to_drive(dest_folder_id, fname, content)
                             index_approved_text(uploaded["id"], "qb", safe_topic, content)
                         st.success(f"Saved **{uploaded['name']}** to Destination Drive and indexed into RAG store!")
-
